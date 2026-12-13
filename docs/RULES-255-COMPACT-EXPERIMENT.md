@@ -1,6 +1,8 @@
 # Experimental compact Rules VM: 255 variable slots, 4-byte instructions
 
-**Status:** host-validated experiment; **not approved for flashing**, not merged, and not yet proposed upstream.  
+> **Update 2026-12-13:** This document records the **November 2026 experiment** and its then-current restrictions. The compact 255-slot design has since been tested on hardware and proposed upstream in [CurlyMoo/rules PR #19](https://github.com/CurlyMoo/rules/pull/19). A separate firmware B combines the latest upstream parser with this extension. The [December 13 ESP32-S3 A/B benchmark](RULES-PARSER-BENCHMARK-20261213.md) measured **13.36× faster** summed Rules preparation/bytecode generation (5,606.0 ms on A versus 419.7 ms mean on B, 17 blocks and 152 slots). Firmware B is still test-only pending runtime validation. Statements below about *not yet being proposed upstream* or *not yet tested on device* describe the historical experiment, not the current status.
+
+**Status (historical):** host-validated experiment; **not approved for flashing**, not merged, and not yet proposed upstream.  
 **Branch:** [`experiment/rules-255-compact-bytecode`](https://github.com/blb4github/HeishaMon/tree/experiment/rules-255-compact-bytecode).  
 **Comparison:** [draft PR #5](https://github.com/blb4github/HeishaMon/pull/5) retains the earlier 8-byte instruction version.
 

@@ -58,7 +58,7 @@ for kind in then else elseif; do
         exit 1
     fi
     if ! grep -q 'PARSE FAILED' "$TMP/$kind-too-long.log" ||
-       ! grep -q 'conditional jump of .* exceeds 255' "$TMP/$kind-too-long.log"; then
+       ! grep -Eq 'conditional jump of .* exceeds 255|Block too long \(a jump over more than 255 operations\)' "$TMP/$kind-too-long.log"; then
         echo "FAIL: oversized $kind branch rejected without clear jump error"
         tail -40 "$TMP/$kind-too-long.log"
         exit 1
