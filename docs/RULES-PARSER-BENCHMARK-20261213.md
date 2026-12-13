@@ -1,5 +1,7 @@
 # Rules parser benchmark — HeishaMon ESP32-S3 (2026-12-13)
 
+> **Follow-up (2026-12-13):** Firmware C (`Alpha-C-61f915e`) uses CurlyMoo's **own** upstream implementation of 255 variable slots. With the same local Rules `2612.08b` (17 blocks, 157 slots), B measured **417.938 ms** and C **424.554 ms** for summed preparation and bytecode generation. All 17 C blocks compiled. See [the full C report](https://github.com/blb4github/HeishaMon/blob/test/firmware-c-curlymoo-native-255/docs/FIRMWARE-C-UPSTREAM-STATUS-20261213.md). The original A/B numbers below use Rules `2612.08` and remain historically valid; do not compare that A reading against the later 2612.08b C measurement as exactly identical test input.
+
 **Status:** on-device A/B comparison completed; parser/bytecode creation performance verified. This is **not** a release qualification or proof of identical heat-pump behaviour during prolonged operation.
 
 ## Purpose and provenance
