@@ -31,7 +31,6 @@
 #define MAXCOMMANDSINBUFFER 10
 #define OPTDATASIZE 20
 
-bool send_command(byte* command, int length);
 void publishRuleExecution(const char *name, uint32_t id, int result, uint32_t duration, bool nested);
 #ifdef ESP32
 extern QueueHandle_t pcbQueue;
@@ -706,7 +705,7 @@ static int8_t vm_value_set(struct rules_t *obj) {
         if(stricmp((char *)&key[1], tmp.name) == 0) {
           uint16_t len = heatpump_command(&tmp, payload, cmd, log_msg);
           log_message(log_msg);
-          send_command(cmd, len);
+          if (len > 0) send_heatpump_setting(cmd, len, tmp.name);
           break;
         }
       }

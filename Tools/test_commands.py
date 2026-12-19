@@ -121,7 +121,7 @@ struct String {
 };
 std::vector<byte> sent;
 int send_count;
-bool send_command(byte* data, int length) {
+bool send_command(byte* data, int length, const char*) {
   ++send_count; sent.assign(data, data + length); return true;
 }
 void log_message(char*) {}

@@ -358,6 +358,10 @@ All the [libs we use](LIBSUSED.md) necessary for compiling.
 [Current list of documented MQTT topics can be found here](MQTT-Topics.md)
 
 ## Communication reliability
+On ESP32-S3, HeishaMon queues commands in arrival order. The serial task spaces Panasonic setting writes by at least 250 ms by default. Scheduled reads and optional PCB messages can still run while a setting write waits. To compare intervals in a test build, set the compiler definition `HEISHAMON_HP_COMMAND_GAP_MS` in milliseconds.
+
+Check the console for `HP command #…` when a command is refused by the queue, waits five seconds at the front of the queue, has an incomplete UART write, or receives no valid reply. A valid reply completes the serial exchange. To verify the setting was applied, check its reported value.
+
 Messages from HeishaMon to the heatpump will occasionally be dropped, especially if multiple settings are changed within a short time. It's not feasible for HeishaMon to retry all dropped messages, so users should implement their own retry logic.
 
 The suggested retry logic is as follows:

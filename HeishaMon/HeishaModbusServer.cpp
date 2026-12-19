@@ -17,7 +17,6 @@
 extern char actData[DATASIZE];
 extern char actDataExtra[DATASIZE];
 extern char actOptData[OPTDATASIZE];
-extern bool send_command(byte* command, int length);
 extern void log_message(char *string);
 
 namespace {
@@ -544,7 +543,7 @@ void executeWrite(const WriteRequest &request) {
   strncpy(topicName, target.name, sizeof(topicName) - 1);
   char payload[sizeof(request.payload)];
   memcpy(payload, request.payload, sizeof(payload));
-  send_heatpump_command(topicName, payload, send_command, log_message, optionalPCB);
+  send_heatpump_command(topicName, payload, send_heatpump_setting, log_message, optionalPCB);
 }
 
 }  // namespace

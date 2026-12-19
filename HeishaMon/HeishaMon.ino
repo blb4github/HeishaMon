@@ -64,7 +64,9 @@ settingsStruct heishamonSettings;
 
 uint32_t neoPixelState = 0; //running neoPixelState
 bool inSetup; //bool to check if still booting
-volatile bool sending = false; // mutex for sending data
+#ifdef ESP8266
+bool sending = false;
+#endif
 bool mqttcallbackinprogress = false; // mutex for processing mqtt callback
 
 bool extraDataBlockAvailable = false; // this will be set to true if, during boot, heishamon detects this heatpump has extra data block (like K and L series do)
@@ -84,7 +86,9 @@ unsigned long lastRunTime = 0;
 unsigned long lastOptionalPCBRunTime = 0;
 unsigned long lastOptionalPCBSave = 0;
 #endif
-volatile unsigned long sendCommandReadTime = 0; //set to millis value during send, allow to wait millis for answer
+#ifdef ESP8266
+unsigned long sendCommandReadTime = 0;
+#endif
 
 unsigned long goodreads = 0;
 unsigned long totalreads = 0;
@@ -146,13 +150,40 @@ unsigned long dallasMqttRestoreStart = 0;
 struct cmdbuffer_t {
   uint8_t length;
   byte data[128];
-} cmdbuffer[MAXCOMMANDSINBUFFER];
+};
 
+#ifdef ESP8266
+static cmdbuffer_t cmdbuffer[MAXCOMMANDSINBUFFER];
 static uint8_t cmdstart = 0;
 static uint8_t cmdend = 0;
 static uint8_t cmdnrel = 0;
 
-#ifdef ESP32
+#else
+#ifndef HEISHAMON_HP_COMMAND_GAP_MS
+#define HEISHAMON_HP_COMMAND_GAP_MS 250U
+#endif
+
+struct QueuedHeatpumpCommand {
+  cmdbuffer_t frame;
+  char name[32];
+  uint32_t id;
+  unsigned long queuedAt;
+};
+
+struct HeatpumpExchange {
+  uint32_t generation;
+  unsigned long started;
+  uint32_t commandId;
+  char commandName[32];
+  bool active;
+};
+
+static HeatpumpExchange currentHeatpumpExchange();
+static uint32_t startHeatpumpExchange(unsigned long now, const QueuedHeatpumpCommand* cmd);
+
+static portMUX_TYPE heatpumpExchangeLock = portMUX_INITIALIZER_UNLOCKED;
+static HeatpumpExchange heatpumpExchange = {};
+static uint32_t lostCommandLogs = 0;
 HeishaModbusServer modbusServer;
 #endif
 
@@ -748,7 +779,7 @@ void readProxy()
       if ((proxydata[0]==0x71 or proxydata[0]==0xF1) and proxydata_length == (PANASONICQUERYSIZE+1)) { //this is a query from cztaw on proxy port
         if (proxydata[0]==0xf1) {  //this is a write query, just pass this message forward as new command
           log_message(_F("PROXY received write query, copy message forward to heatpump"));
-          send_command((byte*)proxydata,proxydata_length-1); //strip CRC, will be calculated again in send_command
+          send_heatpump_setting((byte*)proxydata, proxydata_length-1, "CZ-TAW1 write");
           //then just reply with the current settings, for read and write it is the same as the write is only acknowledged in the next read
           //so we just run to the next if statement
         }
@@ -784,7 +815,45 @@ void readProxy()
 }
 #endif
 
+#ifdef ESP32
+static HeatpumpExchange currentHeatpumpExchange() {
+  portENTER_CRITICAL(&heatpumpExchangeLock);
+  const HeatpumpExchange current = heatpumpExchange;
+  portEXIT_CRITICAL(&heatpumpExchangeLock);
+  return current;
+}
+
+static uint32_t startHeatpumpExchange(unsigned long now, const QueuedHeatpumpCommand* cmd) {
+  portENTER_CRITICAL(&heatpumpExchangeLock);
+  const uint32_t generation = ++heatpumpExchange.generation;
+  heatpumpExchange.started = now;
+  heatpumpExchange.commandId = cmd ? cmd->id : 0;
+  if (cmd) memcpy(heatpumpExchange.commandName, cmd->name, sizeof(cmd->name));
+  heatpumpExchange.active = true;
+  portEXIT_CRITICAL(&heatpumpExchangeLock);
+  return generation;
+}
+
+static bool finishHeatpumpExchange(uint32_t generation) {
+  portENTER_CRITICAL(&heatpumpExchangeLock);
+  const bool matches = heatpumpExchange.active && heatpumpExchange.generation == generation;
+  if (matches) heatpumpExchange.active = false;
+  portEXIT_CRITICAL(&heatpumpExchangeLock);
+  return matches;
+}
+
+static void logHeatpumpCommandFromTx(char* message) {
+  if (xQueueSend(logQueue, message, 0) != pdTRUE) {
+    portENTER_CRITICAL(&heatpumpExchangeLock);
+    ++lostCommandLogs;
+    portEXIT_CRITICAL(&heatpumpExchangeLock);
+  }
+}
+
+bool readSerial(uint32_t generation)
+#else
 bool readSerial()
+#endif
 {
   int len = 0;
   while ((heatpumpSerial.available()) && ((data_length + len) < MAXDATASIZE)) {
@@ -817,7 +886,9 @@ bool readSerial()
 
     if (data_length == (data[1] + 3)) { //we received all data (data[1] is header length field)
       sprintf_P(log_msg, PSTR("Received %d bytes data"), data_length); log_message(log_msg);
-      sending = false; //we received an answer after our last command so from now on we can start a new send request again
+#ifdef ESP8266
+      sending = false;
+#endif
       if (heishamonSettings.logHexdump) logHex(data, data_length);
       if (! isValidReceiveChecksum(data, data_length) ) {
         log_message(_F("Checksum received false!"));
@@ -825,6 +896,9 @@ bool readSerial()
         badcrcread++;
         return false;
       }
+#ifdef ESP32
+      finishHeatpumpExchange(generation);
+#endif
       log_message(_F("Checksum and header received ok!"));
       goodreads++;
 
@@ -888,6 +962,9 @@ bool readSerial()
   return false;
 }
 
+#ifdef ESP8266
+bool send_command(byte* command, int length);
+
 void popCommandBuffer() {
   // to make sure we can pop a command from the buffer
   if ((!sending) && cmdnrel > 0) {
@@ -897,16 +974,18 @@ void popCommandBuffer() {
   }
 }
 
-void pushCommandBuffer(byte* command, int length) {
-  if (cmdnrel + 1 > MAXCOMMANDSINBUFFER) {
-    log_message(_F("Too much commands already in buffer. Ignoring this commands.\n"));
-    return;
+bool pushCommandBuffer(byte* command, int length) {
+  if (cmdnrel >= MAXCOMMANDSINBUFFER) {
+    log_message(_F("HP command rejected: queue full"));
+    return false;
   }
   cmdbuffer[cmdend].length = length;
   memcpy(&cmdbuffer[cmdend].data, command, length);
   cmdend = (cmdend + 1) % (MAXCOMMANDSINBUFFER);
   cmdnrel++;
+  return true;
 }
+#endif
 
 #ifdef ESP32
 void serialTXTask(void *pvParameters) {
@@ -914,6 +993,9 @@ void serialTXTask(void *pvParameters) {
   unsigned long lastHPSendTime = 0;
   unsigned long lastHPExtraSendTime = 0;
   unsigned long lastPCBSaveTime = 0;
+  unsigned long lastSettingSentAt = 0;
+  bool sentSetting = false;
+  uint32_t warnedCommandId = 0;
   char local_log_msg[LOG_MSG_SIZE];
 
   byte localPCBQuery[OPTIONALPCBQUERYSIZE] = {0xF1, 0x11, 0x01, 0x50, 0x00, 0x00, 0x40, 0xFF, 0xFF, 0xE5, 0xFF, 0xFF, 0x00, 0xFF, 0xEB, 0xFF, 0xFF, 0x00, 0x00};
@@ -921,18 +1003,24 @@ void serialTXTask(void *pvParameters) {
   for (;;) {
     unsigned long now = millis();
 
-    if (sending && ((unsigned long)(millis() - sendCommandReadTime) > (SERIALTIMEOUT + OPTIONALPCBQUERYTIME) )) {
-      //clear sending flag if taking too long so the optional pcb can still send regulary
-      //normally the flag would already be cleared by the readserial timeout but if that process hangs (wifi, mqtt issue) this check will free it anyways
-      sending = false;
+    const HeatpumpExchange current = currentHeatpumpExchange();
+    bool busy = current.active;
+    if (busy && (now - current.started > SERIALTIMEOUT + OPTIONALPCBQUERYTIME) &&
+        finishHeatpumpExchange(current.generation)) {
+      busy = false;
+      if (current.commandId) {
+        snprintf(local_log_msg, sizeof(local_log_msg), "HP command #%lu (%s): no valid reply (TX timeout)",
+                 (unsigned long)current.commandId, current.commandName);
+        logHeatpumpCommandFromTx(local_log_msg);
+      }
     }
 
     // highest priority: optional PCB query every second
-    if ((!sending) && ((unsigned long)(now - lastPCBSendTime) >= OPTIONALPCBQUERYTIME)) {
+    if ((!busy) && ((unsigned long)(now - lastPCBSendTime) >= OPTIONALPCBQUERYTIME)) {
       lastPCBSendTime = now;
       if (heishamonSettings.optionalPCB && !heishamonSettings.listenonly) {
-        sending = true;
-        sendCommandReadTime = now;
+        busy = true;
+        startHeatpumpExchange(now, nullptr);
         xQueuePeek(pcbQueue, localPCBQuery, 0);
         byte chk = calcChecksum(localPCBQuery, OPTIONALPCBQUERYSIZE);
         heatpumpSerial.write(localPCBQuery, OPTIONALPCBQUERYSIZE);
@@ -948,10 +1036,10 @@ void serialTXTask(void *pvParameters) {
     }
 
     // second priority: static heatpump query every waitTime seconds
-    if ((!sending) && (!heishamonSettings.listenonly)) {
+    if ((!busy) && (!heishamonSettings.listenonly)) {
       if ((unsigned long)(now - lastHPSendTime) >= (1000 * heishamonSettings.waitTime)) {
-        sending = true;
-        sendCommandReadTime = now;
+        busy = true;
+        startHeatpumpExchange(now, nullptr);
         lastHPSendTime = now;
         byte chk = calcChecksum(panasonicQuery, PANASONICQUERYSIZE);
         heatpumpSerial.write(panasonicQuery, PANASONICQUERYSIZE);
@@ -962,52 +1050,83 @@ void serialTXTask(void *pvParameters) {
     }
 
     // third priority: extra data block query every waitTime seconds (offset from basic query)
-    if ((!sending) && (!heishamonSettings.listenonly) && extraDataBlockAvailable) {
+    if ((!busy) && (!heishamonSettings.listenonly) && extraDataBlockAvailable) {
       if ((unsigned long)(now - lastHPExtraSendTime) >= (1000 * heishamonSettings.waitTime)) {
         lastHPExtraSendTime = now;
-        sending = true;
-        sendCommandReadTime = now;
+        busy = true;
+        startHeatpumpExchange(now, nullptr);
         panasonicQuery[3] = 0x21;
         byte chk = calcChecksum(panasonicQuery, PANASONICQUERYSIZE);
         heatpumpSerial.write(panasonicQuery, PANASONICQUERYSIZE);
         heatpumpSerial.write(chk);
         panasonicQuery[3] = 0x10;
-        xQueueSend(logQueue, (void*)"heatpump extra query sent", 0);
+        snprintf(local_log_msg, sizeof(local_log_msg), "heatpump extra query sent");
+        xQueueSend(logQueue, local_log_msg, 0);
       }
     }    
 
-    // lowest priority: user commands from queue
-    if ((!sending) && (!heishamonSettings.listenonly)) {
-      struct cmdbuffer_t cmd;
-      if (xQueueReceive(cmdQueue, &cmd, 0) == pdTRUE) {
-        sending = true;
-        sendCommandReadTime = now;
-        byte chk = calcChecksum(cmd.data, cmd.length);
-        heatpumpSerial.write(cmd.data, cmd.length);
-        heatpumpSerial.write(chk);
-        sprintf_P(local_log_msg, PSTR("Command datagram sent bytes: %d"), cmd.length + 1);
-        xQueueSend(logQueue,local_log_msg,0);      
+    QueuedHeatpumpCommand cmd;
+    if (cmdQueue && !heishamonSettings.listenonly && xQueuePeek(cmdQueue, &cmd, 0) == pdTRUE) {
+      const auto sendTime = millis();
+      const bool setting = cmd.frame.data[0] == 0xf1;
+      const bool gapElapsed = !setting || !sentSetting || sendTime - lastSettingSentAt >= HEISHAMON_HP_COMMAND_GAP_MS;
+      if (!busy && gapElapsed && xQueueReceive(cmdQueue, &cmd, 0) == pdTRUE) {
+        const uint32_t generation = startHeatpumpExchange(sendTime, &cmd);
+        if (setting) {
+          lastSettingSentAt = sendTime;
+          sentSetting = true;
+        }
+        const byte checksum = calcChecksum(cmd.frame.data, cmd.frame.length);
+        if (heatpumpSerial.write(cmd.frame.data, cmd.frame.length) != cmd.frame.length ||
+            heatpumpSerial.write(checksum) != 1) {
+          finishHeatpumpExchange(generation);
+          snprintf(local_log_msg, sizeof(local_log_msg), "HP command #%lu (%s): incomplete UART write",
+                   (unsigned long)cmd.id, cmd.name);
+          logHeatpumpCommandFromTx(local_log_msg);
+        }
+      } else if (cmd.id != warnedCommandId && sendTime - cmd.queuedAt >= 5000UL) {
+        warnedCommandId = cmd.id;
+        snprintf(local_log_msg, sizeof(local_log_msg), "HP command #%lu (%s): still queued after %lu ms",
+                 (unsigned long)cmd.id, cmd.name, sendTime - cmd.queuedAt);
+        logHeatpumpCommandFromTx(local_log_msg);
       }
     }
 
-    vTaskDelay(1 / portTICK_PERIOD_MS);
+    vTaskDelay(1);
   }
 }
-bool send_command(byte* command, int length) {
+
+bool send_heatpump_setting(byte* command, int length, const char* name) {
+  QueuedHeatpumpCommand cmd = {};
   if (length <= 0) return false;
-  if (length > (int)sizeof(cmdbuffer[0].data)) {
+  if (length > (int)sizeof(cmd.frame.data)) {
     log_message(_F("Command length out of range. Not sending this command."));
     return false;
   }
-  if ( heishamonSettings.listenonly ) {
+  if (heishamonSettings.listenonly) {
     log_message(_F("Not sending this command. Heishamon in listen only mode!"));
     return false;
   }
-  struct cmdbuffer_t cmd;
-  cmd.length = length;
-  memcpy(&cmd.data, command, length);
-  xQueueSend(cmdQueue, &cmd, 0);
+
+  static uint32_t lastCommandId = 0; // All command producers call from the main loop.
+  cmd.id = ++lastCommandId;
+  if (!cmd.id) cmd.id = ++lastCommandId;
+  cmd.queuedAt = millis();
+  cmd.frame.length = length;
+  memcpy(cmd.frame.data, command, length);
+  snprintf(cmd.name, sizeof(cmd.name), "%s", name);
+  if (!cmdQueue || xQueueSend(cmdQueue, &cmd, 0) != pdTRUE) {
+    char message[LOG_MSG_SIZE];
+    snprintf(message, sizeof(message), "HP command #%lu (%s) rejected: %s", (unsigned long)cmd.id,
+             cmd.name, cmdQueue ? "queue full" : "queue unavailable");
+    log_message(message);
+    return false;
+  }
   return true;
+}
+
+bool send_command(byte* command, int length) {
+  return send_heatpump_setting(command, length, "raw/proxy");
 }
 
 #else
@@ -1024,8 +1143,7 @@ bool send_command(byte* command, int length) {
   }
   if ( sending ) {
     log_message(_F("Already sending data. Buffering this send request"));
-    pushCommandBuffer(command, length);
-    return false;
+    return pushCommandBuffer(command, length);
   }
   sending = true; //simple semaphore to only allow one send command at a time, semaphore ends when answered data is received
 
@@ -1038,6 +1156,12 @@ bool send_command(byte* command, int length) {
   if (heishamonSettings.logHexdump) logHex((char*)command, length);
   sendCommandReadTime = millis(); //set sendCommandReadTime when to timeout the answer of this command
   return true;
+}
+#endif
+
+#ifdef ESP8266
+bool send_heatpump_setting(byte* command, int length, const char*) {
+  return send_command(command, length);
 }
 #endif
 
@@ -1087,7 +1211,7 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
     } else if (strncmp(topic_command, mqtt_topic_commands, strlen(mqtt_topic_commands)) == 0)  // check for commands to heishamon
     {
       char* topic_sendcommand = topic_command + strlen(mqtt_topic_commands) + 1; //strip the first 9 "commands/" from the topic to get what we need
-      send_heatpump_command(topic_sendcommand, msg, send_command, log_message, heishamonSettings.optionalPCB);
+      send_heatpump_command(topic_sendcommand, msg, send_heatpump_setting, log_message, heishamonSettings.optionalPCB);
     //use this to receive valid heishamon raw data from other heishamon to debug this OT code
 #ifdef RAWDEBUG
     } else if (strcmp((char*)"panasonic_heat_pump/raw/data", topic) == 0) {  // check for raw heatpump input
@@ -1317,6 +1441,10 @@ int8_t webserver_cb(struct webserver_t *client, void *dat) {
                 memcpy_P(&tmp, &commands[x], sizeof(tmp));
                 if (strcmp((char *)args->name, tmp.name) == 0) {
                   len = heatpump_command(&tmp, cpy, cmd, log_msg);
+                  const bool accepted = len > 0 && send_heatpump_setting(cmd, len, tmp.name);
+                  if (len > 0 && !accepted) {
+                    snprintf(log_msg, sizeof(log_msg), "%s: command not queued", tmp.name);
+                  }
                   if ((client->userdata = realloc(client->userdata, strlen((char *)client->userdata) + strlen(log_msg) + 2)) == NULL) {
                     loggingSerial.printf(PSTR("Out of memory %s:#%d\n"), __FUNCTION__, __LINE__);
                     ESP.restart();
@@ -1325,7 +1453,6 @@ int8_t webserver_cb(struct webserver_t *client, void *dat) {
                   strcat((char *)client->userdata, log_msg);
                   strcat((char *)client->userdata, "\n");
                   log_message(log_msg);
-                  send_command(cmd, len);
                 }
               }
 
@@ -1871,7 +1998,7 @@ void setupConditionals() {
 
 #ifdef ESP32
   pcbQueue = xQueueCreate(1, OPTIONALPCBQUERYSIZE);
-  cmdQueue = xQueueCreate(MAXCOMMANDSINBUFFER, sizeof(cmdbuffer_t));
+  cmdQueue = xQueueCreate(MAXCOMMANDSINBUFFER, sizeof(QueuedHeatpumpCommand));
   logQueue = xQueueCreate(4, LOG_MSG_SIZE);
   
   xTaskCreatePinnedToCore(
@@ -2168,9 +2295,27 @@ void send_optionalpcb_query() {
 #endif
 
 void readHeatpump() {
+#ifdef ESP32
+  static uint32_t receiveGeneration = 0;
+  const HeatpumpExchange current = currentHeatpumpExchange();
+  if (receiveGeneration != current.generation) {
+    data_length = 0;
+    receiveGeneration = current.generation;
+  }
+  const bool expired = current.active && (millis() - current.started > SERIALTIMEOUT);
+  if (expired && finishHeatpumpExchange(current.generation)) {
+    if (current.commandId) {
+      snprintf(log_msg, sizeof(log_msg), "HP command #%lu (%s): no valid reply within %u ms",
+               (unsigned long)current.commandId, current.commandName, (unsigned)SERIALTIMEOUT);
+    } else {
+      snprintf(log_msg, sizeof(log_msg), "Heatpump read timed out after %u ms (%u bytes received)",
+               (unsigned)SERIALTIMEOUT, (unsigned)data_length);
+    }
+#else
   if (sending && ((unsigned long)(millis() - sendCommandReadTime) > SERIALTIMEOUT)) {
-    log_message(_F("Previous read data attempt failed due to timeout!"));
-    sprintf_P(log_msg, PSTR("Received %d bytes data"), data_length);
+    snprintf(log_msg, sizeof(log_msg), "Heatpump read timed out after %u ms (%u bytes received)",
+             (unsigned)SERIALTIMEOUT, (unsigned)data_length);
+#endif
     log_message(log_msg);
     if (heishamonSettings.logHexdump) logHex(data, data_length);
     if (data_length == 0) {
@@ -2180,9 +2325,17 @@ void readHeatpump() {
       tooshortread++;
     }
     data_length = 0; //clear any data in array
-    sending = false; //receiving the answer from the send command timed out, so we are allowed to send a new command
+#ifdef ESP8266
+    sending = false;
+#endif
   }
-  if ( (heishamonSettings.listenonly || sending) && (heatpumpSerial.available() > 0)) readSerial();
+#ifdef ESP32
+  if ((heishamonSettings.listenonly || (current.active && !expired)) && heatpumpSerial.available() > 0) {
+    readSerial(current.generation);
+  }
+#else
+  if ((heishamonSettings.listenonly || sending) && heatpumpSerial.available() > 0) readSerial();
+#endif
 }
 
 void checkBootButton() {
@@ -2224,10 +2377,17 @@ void loop() {
 #ifdef ESP32
   if (heishamonSettings.proxy) readProxy();
 
-  if (logQueue != NULL) {
-    if (xQueueReceive(logQueue, log_msg, 0) == pdTRUE) {
-      log_message(log_msg);
-    }
+  if (logQueue != NULL && xQueueReceive(logQueue, log_msg, 0) == pdTRUE) {
+    log_message(log_msg);
+  }
+  portENTER_CRITICAL(&heatpumpExchangeLock);
+  const uint32_t missedLogs = lostCommandLogs;
+  lostCommandLogs = 0;
+  portEXIT_CRITICAL(&heatpumpExchangeLock);
+  if (missedLogs) {
+    snprintf(log_msg, sizeof(log_msg), "HP command diagnostics queue full: %lu failure logs missed",
+             (unsigned long)missedLogs);
+    log_message(log_msg);
   }
 #endif
 

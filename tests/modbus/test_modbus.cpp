@@ -16,13 +16,13 @@ bool relays[2] = {};
 String getDataValue(char *, unsigned int index) { return readings[0][index]; }
 String getDataValueExtra(char *, unsigned int index) { return readings[1][index]; }
 String getOptDataValue(char *, unsigned int index) { return readings[2][index]; }
-bool send_command(byte *, int) { return true; }
+bool send_heatpump_setting(byte *, int, const char*) { return true; }
 void log_message(char *) {}
 void setRelay1(bool state) { relays[0] = state; }
 void setRelay2(bool state) { relays[1] = state; }
 bool getRelay1() { return relays[0]; }
 bool getRelay2() { return relays[1]; }
-void send_heatpump_command(char *topic, char *payload, bool (*)(byte *, int), void (*)(char *), bool) {
+void send_heatpump_command(char *topic, char *payload, bool (*)(byte *, int, const char*), void (*)(char *), bool) {
   lastCommand = topic; lastPayload = payload;
 }
 
