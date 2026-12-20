@@ -176,6 +176,9 @@ struct HeatpumpExchange {
   uint32_t commandId;
   char commandName[32];
   bool active;
+  bool setting;
+  bool completedSetting;
+  unsigned long lastSettingCompletedAt;
 };
 
 static HeatpumpExchange currentHeatpumpExchange();
@@ -829,6 +832,7 @@ static uint32_t startHeatpumpExchange(unsigned long now, const QueuedHeatpumpCom
   heatpumpExchange.started = now;
   heatpumpExchange.commandId = cmd ? cmd->id : 0;
   if (cmd) memcpy(heatpumpExchange.commandName, cmd->name, sizeof(cmd->name));
+  heatpumpExchange.setting = cmd && cmd->frame.data[0] == 0xf1;
   heatpumpExchange.active = true;
   portEXIT_CRITICAL(&heatpumpExchangeLock);
   return generation;
@@ -837,9 +841,20 @@ static uint32_t startHeatpumpExchange(unsigned long now, const QueuedHeatpumpCom
 static bool finishHeatpumpExchange(uint32_t generation) {
   portENTER_CRITICAL(&heatpumpExchangeLock);
   const bool matches = heatpumpExchange.active && heatpumpExchange.generation == generation;
-  if (matches) heatpumpExchange.active = false;
+  if (matches) {
+    // Pace the next setting from transaction completion, including timeouts.
+    if (heatpumpExchange.setting) {
+      heatpumpExchange.lastSettingCompletedAt = millis();
+      heatpumpExchange.completedSetting = true;
+    }
+    heatpumpExchange.active = false;
+  }
   portEXIT_CRITICAL(&heatpumpExchangeLock);
   return matches;
+}
+
+static bool heatpumpSettingGapElapsed(const HeatpumpExchange& current, unsigned long now) {
+  return !current.completedSetting || now - current.lastSettingCompletedAt >= HEISHAMON_HP_COMMAND_GAP_MS;
 }
 
 static void logHeatpumpCommandFromTx(char* message) {
@@ -993,8 +1008,6 @@ void serialTXTask(void *pvParameters) {
   unsigned long lastHPSendTime = 0;
   unsigned long lastHPExtraSendTime = 0;
   unsigned long lastPCBSaveTime = 0;
-  unsigned long lastSettingSentAt = 0;
-  bool sentSetting = false;
   uint32_t warnedCommandId = 0;
   char local_log_msg[LOG_MSG_SIZE];
 
@@ -1067,15 +1080,13 @@ void serialTXTask(void *pvParameters) {
 
     QueuedHeatpumpCommand cmd;
     if (cmdQueue && !heishamonSettings.listenonly && xQueuePeek(cmdQueue, &cmd, 0) == pdTRUE) {
+      // RX or the TX timeout may have completed an exchange since the loop snapshot.
+      const HeatpumpExchange pacing = currentHeatpumpExchange();
       const auto sendTime = millis();
       const bool setting = cmd.frame.data[0] == 0xf1;
-      const bool gapElapsed = !setting || !sentSetting || sendTime - lastSettingSentAt >= HEISHAMON_HP_COMMAND_GAP_MS;
-      if (!busy && gapElapsed && xQueueReceive(cmdQueue, &cmd, 0) == pdTRUE) {
+      const bool gapElapsed = !setting || heatpumpSettingGapElapsed(pacing, sendTime);
+      if (!busy && !pacing.active && gapElapsed && xQueueReceive(cmdQueue, &cmd, 0) == pdTRUE) {
         const uint32_t generation = startHeatpumpExchange(sendTime, &cmd);
-        if (setting) {
-          lastSettingSentAt = sendTime;
-          sentSetting = true;
-        }
         const byte checksum = calcChecksum(cmd.frame.data, cmd.frame.length);
         if (heatpumpSerial.write(cmd.frame.data, cmd.frame.length) != cmd.frame.length ||
             heatpumpSerial.write(checksum) != 1) {
