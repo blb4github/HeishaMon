@@ -183,6 +183,7 @@ struct HeatpumpExchange {
 
 static HeatpumpExchange currentHeatpumpExchange();
 static uint32_t startHeatpumpExchange(unsigned long now, const QueuedHeatpumpCommand* cmd);
+static bool heatpumpSettingGapElapsed(const HeatpumpExchange& current, unsigned long now);
 
 static portMUX_TYPE heatpumpExchangeLock = portMUX_INITIALIZER_UNLOCKED;
 static HeatpumpExchange heatpumpExchange = {};
